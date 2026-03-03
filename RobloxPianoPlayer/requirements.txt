@@ -1,0 +1,5 @@
+mido
+librosa
+pynput
+numpy
+soundfile
