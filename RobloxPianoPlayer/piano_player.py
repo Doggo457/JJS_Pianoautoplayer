@@ -236,29 +236,38 @@ def press_key(keyboard, midi_note):
         keyboard.release(key_char)
 
 
+paused = False
 stop_playing = False
 
 def _on_press(key):
-    global stop_playing
+    global paused, stop_playing
     if key == Key.esc:
-        stop_playing = True
-        return False  # stop listener
+        if paused:
+            # Already paused — stop (back to menu)
+            stop_playing = True
+            return False
+        else:
+            paused = True
+            print("\n  PAUSED — press Home to resume, Esc to stop")
+    elif key == Key.home and paused:
+        paused = False
+        print("  Resumed!\n")
 
 
 def play_events(events, speed=1.0, delay=5):
     """Play note events by simulating keyboard input."""
-    global stop_playing
+    global paused, stop_playing
+    paused = False
     stop_playing = False
     keyboard = Controller()
 
-    # Listen for Escape to stop
     listener = Listener(on_press=_on_press)
     listener.start()
 
-    print(f"\nStarting in {delay} seconds — switch to Roblox now! (press Esc to stop)")
+    print(f"\nStarting in {delay} seconds — switch to Roblox now!")
+    print("  Esc = pause, Home = resume, Esc while paused = back to menu")
     for i in range(delay, 0, -1):
         if stop_playing:
-            print("\n  Stopped!")
             listener.stop()
             return
         print(f"  {i}...")
@@ -272,19 +281,35 @@ def play_events(events, speed=1.0, delay=5):
 
     start_real = time.perf_counter()
     start_song = events[0][1]
+    pause_offset = 0.0
 
     for midi_note, note_time, note_dur in events:
         if stop_playing:
             break
 
-        target_real = start_real + (note_time - start_song) / speed
+        # Wait while paused
+        if paused:
+            pause_start = time.perf_counter()
+            while paused and not stop_playing:
+                time.sleep(0.05)
+            pause_offset += time.perf_counter() - pause_start
+            if stop_playing:
+                break
+
+        target_real = start_real + pause_offset + (note_time - start_song) / speed
         now = time.perf_counter()
         wait = target_real - now
         if wait > 0:
-            time.sleep(wait)
+            end_time = now + wait
+            while time.perf_counter() < end_time:
+                if paused or stop_playing:
+                    break
+                time.sleep(min(0.01, end_time - time.perf_counter()))
 
-        if stop_playing:
-            break
+            if stop_playing:
+                break
+            if paused:
+                continue
 
         note_name = midi_to_note_name(midi_note)
         key_info = MIDI_TO_KEY.get(midi_note, ('?', False))
@@ -295,12 +320,9 @@ def play_events(events, speed=1.0, delay=5):
 
     listener.stop()
 
-    if stop_playing:
-        print("\n  Stopped by Esc!")
-        return
-
-    elapsed = time.perf_counter() - start_real
-    print(f"\nDone! Played {len(events)} notes in {elapsed:.1f}s")
+    if not stop_playing:
+        elapsed = time.perf_counter() - start_real - pause_offset
+        print(f"\nDone! Played {len(events)} notes in {elapsed:.1f}s")
 
 
 # ---------------------------------------------------------------------------
@@ -309,42 +331,59 @@ def play_events(events, speed=1.0, delay=5):
 
 SUPPORTED_EXTS = ('.mid', '.midi', '.mp3')
 
-def find_file_in_songs_dir():
-    """Find a playable file in the songs/ folder."""
+def get_songs_dir():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     songs_dir = os.path.join(script_dir, "songs")
     os.makedirs(songs_dir, exist_ok=True)
+    return songs_dir
+
+
+def list_songs():
+    """List all playable files in the songs/ folder."""
+    songs_dir = get_songs_dir()
     files = []
     for ext in SUPPORTED_EXTS:
         files.extend(glob.glob(os.path.join(songs_dir, f"*{ext}")))
-    if not files:
-        return None
-    # Prefer MIDI over MP3
     midi_files = [f for f in files if f.lower().endswith(('.mid', '.midi'))]
     mp3_files = [f for f in files if f.lower().endswith('.mp3')]
-    ordered = midi_files + mp3_files
-    if len(ordered) == 1:
-        print(f"Auto-detected: {os.path.basename(ordered[0])}")
-        return ordered[0]
-    print("Multiple files found:")
-    for i, path in enumerate(ordered, 1):
-        tag = "[MIDI]" if path in midi_files else "[MP3]"
-        print(f"  {i}. {tag} {os.path.basename(path)}")
-    choice = input("Pick a number: ").strip()
-    try:
-        return ordered[int(choice) - 1]
-    except (ValueError, IndexError):
-        print("Invalid choice.")
-        sys.exit(1)
+    return midi_files + mp3_files
+
+
+def show_menu():
+    """Show the main menu and return the user's choice."""
+    print("\n================================")
+    print("  Roblox Piano Auto-Player")
+    print("================================\n")
+
+    songs = list_songs()
+    if not songs:
+        print("  No songs found! Place MIDI or MP3 files in the 'songs' folder.\n")
+        input("  Press Enter to refresh...")
+        return None
+
+    print("  Songs:")
+    for i, path in enumerate(songs, 1):
+        ext = os.path.splitext(path)[1].lower()
+        tag = "[MIDI]" if ext in ('.mid', '.midi') else "[MP3]"
+        print(f"    {i}. {tag} {os.path.basename(path)}")
+
+    print(f"\n    S. Change speed (current: {current_speed}x)")
+    print(f"    D. Change delay (current: {current_delay}s)")
+    print("    Q. Quit")
+
+    choice = input("\n  Pick a song number (or S/D/Q): ").strip().lower()
+    return choice
+
+
+current_speed = 1.0
+current_delay = 5
 
 
 def main():
+    global current_speed, current_delay
+
     parser = argparse.ArgumentParser(
         description="Roblox Piano Auto-Player (MIDI or MP3)"
-    )
-    parser.add_argument(
-        "file", nargs="?", default=None,
-        help="Path to a MIDI or MP3 file (auto-detects if omitted)"
     )
     parser.add_argument(
         "--speed", type=float, default=1.0,
@@ -355,22 +394,52 @@ def main():
         help="Seconds to wait before playing (default: 5)"
     )
     args = parser.parse_args()
+    current_speed = args.speed
+    current_delay = args.delay
 
-    filepath = args.file or find_file_in_songs_dir()
-    if not filepath:
-        print("No MIDI or MP3 file found. Place one in the 'songs' folder or pass a path.")
-        sys.exit(1)
+    while True:
+        choice = show_menu()
+        if choice is None:
+            continue
+        if choice == 'q':
+            print("  Goodbye!")
+            break
+        if choice == 's':
+            try:
+                val = float(input("  Enter speed (e.g. 1.0, 1.5, 0.5): ").strip())
+                if val > 0:
+                    current_speed = val
+            except ValueError:
+                print("  Invalid number.")
+            continue
+        if choice == 'd':
+            try:
+                val = int(input("  Enter delay in seconds: ").strip())
+                if val >= 0:
+                    current_delay = val
+            except ValueError:
+                print("  Invalid number.")
+            continue
 
-    ext = os.path.splitext(filepath)[1].lower()
-    if ext in ('.mid', '.midi'):
-        events = analyze_midi(filepath)
-    elif ext == '.mp3':
-        events = analyze_audio(filepath)
-    else:
-        print(f"Unsupported file type: {ext}")
-        sys.exit(1)
+        songs = list_songs()
+        try:
+            idx = int(choice) - 1
+            filepath = songs[idx]
+        except (ValueError, IndexError):
+            print("  Invalid choice.")
+            continue
 
-    play_events(events, speed=args.speed, delay=args.delay)
+        ext = os.path.splitext(filepath)[1].lower()
+        if ext in ('.mid', '.midi'):
+            events = analyze_midi(filepath)
+        elif ext == '.mp3':
+            events = analyze_audio(filepath)
+        else:
+            print(f"  Unsupported file type: {ext}")
+            continue
+
+        play_events(events, speed=current_speed, delay=current_delay)
+        # After song finishes or is stopped, loop back to menu
 
 
 if __name__ == "__main__":
